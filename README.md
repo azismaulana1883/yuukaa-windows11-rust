@@ -1,6 +1,6 @@
 # Win11-Yuukaa (`yuukaa-windows11-rust`)
 
-> **An Open-Source, Pure-Rust Customized Windows 11 ISO Builder** — inspired by Ghost Spectre, engineered in Rust to replace heavy Windows shell & utility bloat with lightweight native Win32 apps while keeping Windows Defender and core system stability intact.
+> **An Open-Source, Pure-Rust Customized Windows 11 ISO Builder**, engineered in Rust to replace heavy Windows shell & utility bloat with lightweight native Win32 apps while keeping Windows Defender and core system stability intact.
 >
 > **Created by Azis Maulana (Yuukaa Developer)** · Dual-licensed under **MIT OR Apache-2.0**
 
