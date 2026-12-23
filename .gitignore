@@ -1,0 +1,25 @@
+# Large base/built media, VM images, and temporary WIM/ISO workspaces
+*.iso
+*.wim
+*.esd
+*.vhdx
+*.vhd
+*.VMRS
+*.vmgs
+*.vmcx
+*.log
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+work/
+vm/
+
+# Compiled binaries and Cargo build artifacts
+builder/target/
+target/
+windows-rust-iso.exe
+payload/winrust/*.exe
+!payload/winrust/.gitkeep
+payload/yuukaa/*.exe
+!payload/yuukaa/.gitkeep
