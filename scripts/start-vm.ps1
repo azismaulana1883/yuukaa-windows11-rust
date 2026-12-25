@@ -23,6 +23,11 @@ try {
     }
 
     if ($vm.State -eq 'Off') {
+        $mem = Get-VMMemory -VMName $VmName -ErrorAction SilentlyContinue
+        if ($mem -and ($mem.DynamicMemoryEnabled -or $mem.Startup -lt 8GB)) {
+            Write-Host "[*] Mengunci RAM statis VM menjadi 8 GB..." -ForegroundColor Cyan
+            Set-VMMemory -VMName $VmName -DynamicMemoryEnabled $false -StartupBytes 8GB
+        }
         $dvd = Get-VMDvdDrive -VMName $VmName -ErrorAction SilentlyContinue
         if ($dvd) {
             Write-Host "[*] Melepas DVD installer agar langsung boot ke Windows di hard disk virtual..." -ForegroundColor Cyan

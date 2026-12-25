@@ -19,6 +19,7 @@ vm/
 builder/target/
 target/
 windows-rust-iso.exe
+YuukaaUSBWriter.exe
 payload/winrust/*.exe
 !payload/winrust/.gitkeep
 payload/yuukaa/*.exe

@@ -12,11 +12,12 @@ Tested on **Windows 11 Client x64 (Build `26300.9457`)** inside Hyper-V Generati
 
 | Metric | First Unoptimized Boot | Final `Win11-Yuukaa.iso` |
 |---|---|---|
-| **Idle Memory Used** | ~5.1 GB (64%) | **~2.2 GB (~28%)** |
-| **Desktop Shell & Tools (`topbar`, `rust-explorer`, `rs-shell`, `Task Manager`, `YuukaaGuard`, `rs-launcher`)** | Stock Windows shell (~366+ MB) | **~93 MB combined** |
-| **Windows Defender (`WinDefend`)** | Enabled | **Kept Enabled** + `YuukaaGuard` (`6,540` preloaded sigs) |
-| **Hardware / OOBE Requirements** | TPM 2.0 + Secure Boot + Online MSA | **Bypassed** (`LabConfig` + `BypassNRO` + Auto-Local Admin) |
-| **Windows Update** | Forced background updates | **Paused offline cleanly** (1-click toggle back in `Yuukaa Toolbox`) |
+| **Idle Memory Used** | ~5.1 GB (64%) | **~1.9–2.2 GB (Static UI, Defender OFF)** |
+| **Desktop Shell & Tools (`topbar`, `rust-explorer`, `rs-shell`, `Task Manager`, `YuukaaGuard`, `rs-launcher`)** | Stock Windows shell (~366+ MB) | **~93 MB combined** (`--tray --shield`) |
+| **Security Architecture** | Heavy background `MsMpEng.exe` | **Defender OFF by default** + **`YuukaaGuard --tray --shield`** (re-enable Defender anytime in `Yuukaa Toolbox`) |
+| **Hardware / OOBE Requirements** | TPM 2.0 + Secure Boot + Online MSA | **Bypassed** (`LabConfig` + `BypassNRO` + Local Account ready) |
+| **Windows Update & Wi-Fi/Location** | Forced background updates | **Permanently Locked OFF** (`WlanSvc` + `lfsvc` + Location `Allow` kept ON for 24H2+ Wi-Fi) |
+| **ISO Split & Low-RAM WinPE Boot** | Monolithic `.esd` (needs NTFS + high WinPE RAM) | **Portable FAT32 `install.swm` (`<= 3,800 MB`)** — copy-pasteable directly or flashed with `YuukaaUSBWriter.exe` |
 
 ---
 
@@ -30,9 +31,11 @@ Many aggressive custom ISOs strip out `explorer.exe`, Windows Defender, Microsof
    - **Instant Search (`Alt+Space`)**: `WSearch` service disabled and `SearchHost.exe` muted via IFEO; **`rs.exe` + `rs-launcher.exe`** index NTFS MFT directly.
    - **Settings (`Win+I`) & Daily Tools**: `rust-settings.exe`, `wintools.exe` (Notepad, Calculator, Regedit, Event Viewer, Device Manager, Disk Management, Media Player via IFEO), `photoview.exe`, `wiztree.exe`, and `rs-du.exe`.
 2. **YuukaaSuite Built-In** (from companion repo **[azismaulana1883/yuukaawinrust-project](https://github.com/azismaulana1883/yuukaawinrust-project)**):
-   - **`Yuukaa Toolbox`** — Pure-Rust post-install control center (`+crt-static`, zero `VCRUNTIME140.dll` needed): 1-click **Windows Update Disable/Enable**, Shell switcher (`Topbar` ↔ `Win11 Taskbar`), Power Plan, Hibernation toggle, App Launcher, and `winget` Quick Install.
+   - **`Yuukaa Toolbox`** — Pure-Rust post-install control center (`+crt-static`, zero `VCRUNTIME140.dll` needed): 1-click **Windows Update Lock**, **Wi-Fi/WLAN & Location** fix, **Static UI Mode (`DragFullWindows=0`)**, **Drivers & Hardware** auto-scan + Catalog/Temp-WU WHQL driver installer + `.inf` backup, **Tamper-aware Defender** toggle, Shell switcher, Power Plan, Hibernation toggle, App Launcher, and `winget` Quick Install.
+   - **`YuukaaUSBWriter.exe` ("Rufus Versi Adem")** — Built-in Pure-Rust USB bootable flasher with `Dual (32 GB FAT32 Boot + NTFS Data/Games)` / `Single FAT32`, thermal speed throttling (`Adem` / `Seimbang` / `Cepat`) for USB SSD enclosures, and SHA-256 verification.
    - **`YuukaaCleaner`** — Disk Cleaner, Smart Drive Analyzer, SSD TRIM / HDD Defrag, App Sleeper, Game Boost HUD Overlay, and Universal **Dynamic VRAM Focus** (NVIDIA / AMD / Intel).
-   - **`YuukaaGuard`** — Lightweight AV companion paired with Windows Defender (preloaded `yuukaadb.bin` + `<= 8 MB` Bloom filter, PE/Script heuristics, Live Shield, XOR Quarantine).
+   - **`YuukaaGuard`** — Default active tray Live Shield (`--tray --shield`), preloaded `yuukaadb.bin` + `<= 8 MB` Bloom filter, PE/Script heuristics, XOR Quarantine.
+   - **`Chrome-RS` & `rs-explorer-shim.exe`** — Lightweight native Rust browser (`+crt-static`) and IFEO silent shell redirector keeping `EdgeWebView2` intact for third-party game launchers.
    - **`YuukaaDiskHealth`**, **`YuukaaSnip`**, and **`WinnYuuk Custom UI`** (Live Video & Scene wallpapers).
 3. **Aggressive Yet Safe RAM & Bloat Reduction:**
    - Strips 23+ preinstalled consumer Appx bloat packages via [remove_appx.txt](config/remove_appx.txt) while **protecting** `Microsoft.WindowsStore`, `VCLibs`, `UI.Xaml`, `.NET`, `DesktopAppInstaller`, `XboxIdentityProvider`, `GamingServices`, and `SecHealthUI`.
@@ -105,6 +108,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-all.ps1
 ```
 
 Helper launchers included at repo root:
+- **`BUILD-ISO-ONLY.bat`** — Builds `output\Win11-Yuukaa.iso` (`split install.swm <= 3,800 MB`, Portable FAT32) without launching Hyper-V VM.
+- **`YuukaaUSBWriter.exe`** — Thermal-safe GUI USB writer (`Dual 32GB FAT32 Boot + NTFS Data`, `Single FAT32`, `Copy/Verify Only`) built from `builder\yuukaa-usb-writer`.
 - **`BUILD-AND-TEST-VM.bat`** — Checks/installs ADK `oscdimg.exe`, builds `output\Win11-Yuukaa.iso`, resets `Win11-Rust-Test` VM cleanly (`-Fresh`), and boots into Windows Setup.
 - **`TEST-IN-VM.bat`** — Boots/installs an existing `output\Win11-Yuukaa.iso` inside Hyper-V Gen 2 (`8 GB` RAM, `6` vCPU, `60 GB` dynamic VHDX).
 - **`START-VM.bat`** — Detaches the setup DVD and boots your already-installed `Win11-Rust-Test` VM straight to the Rust Desktop without entering setup/partition screens.
@@ -119,8 +124,10 @@ windows-rust-iso/
 ├── builder/
 │   ├── .cargo/config.toml         # +crt-static (zero VCRUNTIME140.dll runtime needed)
 │   ├── Cargo.toml                 # Cargo workspace
-│   ├── windows-rust-iso/          # Rust CLI builder (check / build / package + unit tests)
-│   └── yuukaa-toolbox/            # Standalone Win32 Control Center UI + unit tests
+│   ├── windows-rust-iso/          # Rust CLI builder (split .swm / --esd / check / build / package + unit tests)
+│   ├── rs-explorer-shim/          # Pure-Rust IFEO redirector (routes explorer & silences UWP hosts)
+│   ├── yuukaa-usb-writer/         # Pure-Rust "Rufus Versi Adem" GUI flasher + SHA-256 verifier
+│   └── yuukaa-toolbox/            # Standalone Win32 Control Center (Switches + Drivers/GPU tab) + tests
 ├── config/
 │   ├── autounattend.xml           # LabConfig bypasses, BypassNRO, Yuukaa admin AutoLogon
 │   ├── SetupComplete.cmd          # SYSTEM setup: rs.exe, IFEO, OpenWith, shortcuts

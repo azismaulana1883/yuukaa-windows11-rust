@@ -24,6 +24,11 @@ Microsoft.WindowsFeedbackHub
 Microsoft.WindowsMaps
 Microsoft.WindowsSoundRecorder
 Microsoft.YourPhone
+MicrosoftWindows.CrossDevice
+Microsoft.WidgetsPlatformRuntime
+Microsoft.MicrosoftEdge.Stable
+Microsoft.MicrosoftEdgeDevToolsClient
+Microsoft.Whiteboard
 Microsoft.ZuneMusic
 Microsoft.ZuneVideo
 MicrosoftCorporationII.MicrosoftFamily

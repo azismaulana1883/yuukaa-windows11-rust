@@ -4,7 +4,8 @@ param(
     [string]$Edition = "Windows 11 Pro",
     [string]$VmName = "Win11-Rust-Test",
     [switch]$SkipVm,
-    [switch]$KeepVmDisk
+    [switch]$KeepVmDisk,
+    [switch]$NoPause
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,7 @@ if (-not $isAdmin) {
     if ($VmName) { $argList += @("-VmName", "`"$VmName`"") }
     if ($SkipVm) { $argList += "-SkipVm" }
     if ($KeepVmDisk) { $argList += "-KeepVmDisk" }
+    if ($NoPause) { $argList += "-NoPause" }
     $p = Start-Process -FilePath "$PSHOME\powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList $argList
     exit $p.ExitCode
 }
@@ -71,7 +73,7 @@ try {
         & (Join-Path $PSScriptRoot "setup-vm.ps1") @vmArgs
     } else {
         Write-Host "`n[OK] Win11-Yuukaa.iso siap di: $outIso" -ForegroundColor Green
-        Read-Host "Tekan Enter untuk menutup"
+        if (-not $NoPause) { Read-Host "Tekan Enter untuk menutup" }
     }
 } catch {
     Write-Host "`n[ERROR] $($_.Exception.Message)" -ForegroundColor Red

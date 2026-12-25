@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rs-explorer-shim"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -256,6 +263,14 @@ dependencies = [
 
 [[package]]
 name = "yuukaa-toolbox"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows-sys",
+]
+
+[[package]]
+name = "yuukaa-usb-writer"
 version = "0.1.0"
 dependencies = [
  "embed-resource",

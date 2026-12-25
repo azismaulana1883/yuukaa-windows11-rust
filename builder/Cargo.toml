@@ -2,6 +2,8 @@
 members = [
     "yuukaa-toolbox",
     "windows-rust-iso",
+    "rs-explorer-shim",
+    "yuukaa-usb-writer",
 ]
 resolver = "2"
 

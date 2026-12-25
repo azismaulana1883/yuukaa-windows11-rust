@@ -44,6 +44,7 @@ try {
             Stop-VM -Name $VmName -TurnOff -Force
         }
         Remove-VM -Name $VmName -Force
+        Start-Sleep -Milliseconds 500
         if (Test-Path $vmDir) {
             Remove-Item -Recurse -Force $vmDir -ErrorAction SilentlyContinue
         }
@@ -57,6 +58,19 @@ try {
         if ($existing.State -ne 'Off') {
             Stop-VM -Name $VmName -TurnOff -Force
         }
+        Set-VMMemory -VMName $VmName -DynamicMemoryEnabled $false -StartupBytes ($MemoryGB * 1GB)
+        Set-VM -VM $existing -ProcessorCount $CpuCount -StaticMemory -MemoryStartupBytes ($MemoryGB * 1GB) -AutomaticCheckpointsEnabled:$false
+        if (-not (Get-VMHardDiskDrive -VMName $VmName -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path $vhdPath)) {
+                New-VHD -Path $vhdPath -SizeBytes ($DiskGB * 1GB) -Dynamic | Out-Null
+            }
+            Add-VMHardDiskDrive -VMName $VmName -Path $vhdPath
+            $switch = (Get-VMSwitch -SwitchType External -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if (-not $switch) { $switch = (Get-VMSwitch -Name "Default Switch" -ErrorAction SilentlyContinue) }
+            if ($switch) {
+                Get-VMNetworkAdapter -VMName $VmName | Connect-VMNetworkAdapter -VMSwitch $switch
+            }
+        }
         $dvd = Get-VMDvdDrive -VMName $VmName | Select-Object -First 1
         if ($dvd) {
             Set-VMDvdDrive -VMDvdDrive $dvd -Path $IsoPath
@@ -65,11 +79,12 @@ try {
         }
         Set-VMFirmware -VMName $VmName -EnableSecureBoot Off -FirstBootDevice $dvd
     } else {
-        Write-Host "[*] Membuat VM Hyper-V Generation 2 '$VmName' ($MemoryGB GB RAM, $CpuCount vCPU, $DiskGB GB VHDX)..." -ForegroundColor Cyan
+        Write-Host "[*] Membuat VM Hyper-V Generation 2 '$VmName' ($MemoryGB GB Static RAM, $CpuCount vCPU, $DiskGB GB VHDX)..." -ForegroundColor Cyan
         if (Test-Path $vhdPath) { Remove-Item -Force $vhdPath }
         New-VHD -Path $vhdPath -SizeBytes ($DiskGB * 1GB) -Dynamic | Out-Null
         $vm = New-VM -Name $VmName -MemoryStartupBytes ($MemoryGB * 1GB) -Generation 2 -Path (Join-Path $root "vm")
-        Set-VM -VM $vm -ProcessorCount $CpuCount -DynamicMemory:$false -AutomaticCheckpointsEnabled:$false
+        Set-VM -VM $vm -ProcessorCount $CpuCount -StaticMemory -MemoryStartupBytes ($MemoryGB * 1GB) -AutomaticCheckpointsEnabled:$false
+        Set-VMMemory -VMName $VmName -DynamicMemoryEnabled $false -StartupBytes ($MemoryGB * 1GB)
         Add-VMHardDiskDrive -VM $vm -Path $vhdPath
         $dvd = Add-VMDvdDrive -VM $vm -Path $IsoPath -Passthru
         Set-VMFirmware -VM $vm -EnableSecureBoot Off -FirstBootDevice $dvd

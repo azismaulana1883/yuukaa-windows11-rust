@@ -13,12 +13,14 @@ use windows_sys::Win32::{
 };
 
 const REQUIRED_WINRUST: &[&str] = &[
+    "chrome-rs.exe",
     "debloat.exe",
     "oxid-settings.exe",
     "photoview.exe",
     "purge.exe",
     "reshell.exe",
     "rs-du.exe",
+    "rs-explorer-shim.exe",
     "rs-launcher.exe",
     "rs-shell.exe",
     "rs-wallpaper.exe",
@@ -61,10 +63,23 @@ const PROTECTED_APPX: &[&str] = &[
     "microsoft.windowsterminal",
     "microsoft.gamingservices",
     "microsoft.xboxidentityprovider",
-    "shellexperiencehost",
-    "startmenuexperiencehost",
+    "microsoftedge.webview2",
+    "microsoft.edge.webview2",
     "microsoft.windows.photos",
     "microsoft.windowscalculator",
+];
+
+const CAPABILITY_BLOAT: &[&str] = &[
+    "app.stepsrecorder",
+    "app.support.quickassist",
+    "hello.face",
+    "mathrecognizer",
+    "browser.internetexplorer",
+    "microsoft.windows.wordpad",
+    "onecoreuap.onesync",
+    "language.handwriting",
+    "language.speech",
+    "language.texttospeech",
 ];
 
 const HOSTS_MARKER: &str = "# BEGIN YUUKAA NON-MICROSOFT BLOCKLIST";
@@ -77,6 +92,7 @@ struct CliOpts {
     index: Option<u32>,
     edition: String,
     keep_work: bool,
+    use_esd: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +414,63 @@ fn should_remove_appx(package_name: &str, bloat_patterns: &[String]) -> bool {
     })
 }
 
+fn parse_capabilities(dism_stdout: &str) -> Vec<String> {
+    let mut caps = Vec::new();
+    let mut cur_id: Option<String> = None;
+    for raw in dism_stdout.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Capability Identity :") {
+            cur_id = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("State :")
+            && let Some(id) = cur_id.take()
+            && rest.trim().eq_ignore_ascii_case("Installed")
+        {
+            caps.push(id);
+        }
+    }
+    caps
+}
+
+fn should_remove_capability(cap_id: &str) -> bool {
+    let low = cap_id.to_ascii_lowercase();
+    CAPABILITY_BLOAT.iter().any(|pat| low.contains(pat))
+}
+
+fn strip_offline_edge_and_bloat(mount_dir: &Path) {
+    let remove_files = [
+        mount_dir.join(r"Windows\System32\OneDriveSetup.exe"),
+        mount_dir.join(r"Windows\SysWOW64\OneDriveSetup.exe"),
+        mount_dir.join(r"Users\Public\Desktop\Microsoft Edge.lnk"),
+        mount_dir.join(r"ProgramData\Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk"),
+    ];
+    for f in remove_files {
+        if f.is_file() {
+            let _ = run_cmd("attrib", &["-R", "-S", "-H", &f.to_string_lossy()]);
+            if fs::remove_file(&f).is_ok() {
+                println!("      - Removed {}", f.display());
+            }
+        }
+    }
+    // Keep EdgeWebView & EdgeCore intact for gaming communities (Discord, Steam, EA App, Spotify).
+    // Remove only the Microsoft Edge browser & EdgeUpdate binaries/dirs to save disk + ~89 MB idle RAM.
+    for rel in [
+        r"Program Files (x86)\Microsoft\Edge",
+        r"Program Files (x86)\Microsoft\EdgeUpdate",
+    ] {
+        let dir = mount_dir.join(rel);
+        if dir.is_dir() {
+            let p = dir.to_string_lossy().into_owned();
+            let _ = run_cmd("takeown", &["/F", &p, "/R", "/A", "/D", "Y"]);
+            let _ = run_cmd("icacls", &[&p, "/grant", "Administrators:F", "/T", "/C", "/Q"]);
+            let _ = run_cmd("attrib", &["-R", "-S", "-H", &format!("{p}\\*.*"), "/S", "/D"]);
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => println!("      - Removed offline browser folder {rel}"),
+                Err(e) => println!("      [warn] Partial cleanup on {rel}: {e}"),
+            }
+        }
+    }
+}
+
 fn append_hosts_idempotent(existing: &str, append_block: &str) -> String {
     if existing.contains(HOSTS_MARKER) {
         return existing.to_string();
@@ -477,7 +550,7 @@ fn cmd_check(opts: &CliOpts) -> Result<(), String> {
     println!(
         "Payloads & Config: {}",
         if missing == 0 {
-            "ALL PRESENT (16 WinRust + 8 YuukaaSuite + 2 DB + 5 configs + app.ico)".to_string()
+            "ALL PRESENT (18 WinRust incl. Chrome-RS + Shim, 8 YuukaaSuite, 2 DB, 5 configs, app.ico)".to_string()
         } else {
             format!("{missing} file(s) missing!")
         }
@@ -513,6 +586,8 @@ fn inject_winrust_layout(src_dir: &Path, mount_dir: &Path) -> Result<usize, Stri
         ("oxid-settings.exe", "topbar", "oxid-settings.exe"),
         ("rust-explorer.exe", "rust-explorer", "rust-explorer.exe"),
         ("rs-shell.exe", "rust-explorer", "rs-shell.exe"),
+        ("rs-explorer-shim.exe", "rust-explorer", "rs-explorer-shim.exe"),
+        ("chrome-rs.exe", "chrome-rs", "chrome-rs.exe"),
         ("Task manager.exe", "rtaskmgr", "rtaskmgr-win32.exe"),
         ("Task manager.exe", "rtaskmgr", "Task manager.exe"),
         ("rs-du.exe", "rtaskmgr", "rs-du.exe"),
@@ -542,10 +617,12 @@ fn inject_winrust_layout(src_dir: &Path, mount_dir: &Path) -> Result<usize, Stri
 
 fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
     // 1. SOFTWARE Hive
-    println!("[7/9] Applying offline SOFTWARE registry tweaks...");
+    println!("[7/10] Applying offline SOFTWARE registry tweaks...");
     let sw = RegHiveGuard::load(r"HKLM\YUUKAA_SW", &mount_dir.join(r"Windows\System32\config\SOFTWARE"))?;
     let wu_policies = [
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate", "SetDisableUXWUAccess", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate", "DisableWindowsUpdateAccess", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", "1"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate", "DoNotConnectToWindowsUpdateInternetLocations", "1"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoUpdate", "1"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\WindowsUpdate\AU", "AUOptions", "1"),
@@ -563,14 +640,33 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", "0"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Edge", "StartupBoostEnabled", "0"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Edge", "BackgroundModeEnabled", "0"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\EdgeUpdate", "DoNotUpdateToEdgeWithChromium", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\EdgeUpdate", "UpdateDefault", "0"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\EdgeUpdate", "InstallDefault", "0"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", "2"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", "0"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Dsh", "AllowNewsAndInterests", "0"),
         (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows\Windows Chat", "ChatIcon", "3"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender", "DisableAntiVirus", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableBehaviorMonitoring", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableOnAccessProtection", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableScanOnRealtimeEnable", "1"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Spynet", "SpynetReporting", "0"),
+        (r"HKLM\YUUKAA_SW\Policies\Microsoft\Windows Defender\Spynet", "SubmitSamplesConsent", "2"),
     ];
     for (key, val, data) in wu_policies {
         run_checked("reg", &["add", key, "/v", val, "/t", "REG_DWORD", "/d", data, "/f"])?;
     }
+    let _ = run_cmd("reg", &[
+        "add",
+        r"HKLM\YUUKAA_SW\Microsoft\Windows Defender\Features",
+        "/v", "TamperProtection", "/t", "REG_DWORD", "/d", "0", "/f",
+    ]);
+    let winrust_pd = mount_dir.join("ProgramData").join("WinRust");
+    let _ = fs::create_dir_all(&winrust_pd);
+    let _ = fs::write(winrust_pd.join("static-ui.txt"), "1");
     run_checked("reg", &[
         "add",
         r"HKLM\YUUKAA_SW\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe",
@@ -579,7 +675,7 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
     run_checked("reg", &[
         "add",
         r"HKLM\YUUKAA_SW\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe",
-        "/v", "Debugger", "/t", "REG_SZ", "/d", "cmd.exe /c exit", "/f",
+        "/v", "Debugger", "/t", "REG_SZ", "/d", r#""C:\Program Files\rust-explorer\rs-explorer-shim.exe""#, "/f",
     ])?;
     run_checked("reg", &[
         "add",
@@ -598,17 +694,51 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
             "/v", "Debugger", "/t", "REG_SZ", "/d", r#""C:\Program Files\wintools\wintools.exe""#, "/f",
         ])?;
     }
+    for cls in ["Directory", "Folder", "Drive"] {
+        let cmd_key = format!(r"HKLM\YUUKAA_SW\Classes\{cls}\shell\open\command");
+        let _ = run_cmd("reg", &[
+            "add", &cmd_key, "/ve", "/t", "REG_SZ", "/d", r#""C:\Program Files\rust-explorer\rust-explorer.exe" "%1""#, "/f",
+        ]);
+        let _ = run_cmd("reg", &[
+            "add", &cmd_key, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f",
+        ]);
+    }
     run_checked("reg", &[
         "add",
         r"HKLM\YUUKAA_SW\Microsoft\Windows NT\CurrentVersion\Winlogon",
         "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", "0", "/f",
     ])?;
+    // Guarantee Location access for Wi-Fi scanning in Windows 11 24H2/26300
+    for loc_key in [
+        r"HKLM\YUUKAA_SW\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+        r"HKLM\YUUKAA_SW\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+    ] {
+        let _ = run_cmd("reg", &["add", loc_key, "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"]);
+    }
+    let _ = run_cmd("reg", &[
+        "add",
+        r"HKLM\YUUKAA_SW\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}",
+        "/v", "SensorPermissionState", "/t", "REG_DWORD", "/d", "1", "/f",
+    ]);
     sw.unload()?;
 
-    // 2. SYSTEM Hive (keep wuauserv/UsoSvc Manual during OOBE so ZDP returns fast instead of hanging; disabled post-OOBE)
-    println!("[7/9] Applying offline SYSTEM services & LabConfig tweaks...");
+    // 2. SYSTEM Hive (keep wuauserv/UsoSvc Manual during OOBE so ZDP returns fast; permanently disabled post-OOBE)
+    println!("[7/10] Applying offline SYSTEM services, Wi-Fi/WLAN, Low-RAM, VBS-off & LabConfig tweaks...");
     let sys = RegHiveGuard::load(r"HKLM\YUUKAA_SYS", &mount_dir.join(r"Windows\System32\config\SYSTEM"))?;
     for svc in ["wuauserv", "UsoSvc", "DoSvc"] {
+        let key = format!(r"HKLM\YUUKAA_SYS\ControlSet001\Services\{svc}");
+        let _ = run_cmd("reg", &["add", &key, "/v", "Start", "/t", "REG_DWORD", "/d", "3", "/f"]);
+    }
+    for svc in ["WlanSvc", "lfsvc", "Wcmsvc", "Dhcp", "Dnscache"] {
+        let key = format!(r"HKLM\YUUKAA_SYS\ControlSet001\Services\{svc}");
+        let _ = run_cmd("reg", &["add", &key, "/v", "Start", "/t", "REG_DWORD", "/d", "2", "/f"]);
+    }
+    let _ = run_cmd("reg", &[
+        "add",
+        r"HKLM\YUUKAA_SYS\ControlSet001\Services\lfsvc\Service\Configuration",
+        "/v", "Status", "/t", "REG_DWORD", "/d", "1", "/f",
+    ]);
+    for svc in ["rmsvc", "netprofm", "NlaSvc", "wcncsvc"] {
         let key = format!(r"HKLM\YUUKAA_SYS\ControlSet001\Services\{svc}");
         let _ = run_cmd("reg", &["add", &key, "/v", "Start", "/t", "REG_DWORD", "/d", "3", "/f"]);
     }
@@ -629,13 +759,46 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
         "WSearch",
         "WSAIFabricSvc",
         "InventorySvc",
+        "Spooler",
+        "WbioSrvc",
+        "edgeupdate",
+        "edgeupdatem",
+        "MicrosoftEdgeElevationService",
+        "OneSyncSvc",
+        "PimIndexMaintenanceSvc",
+        "UnistoreSvc",
+        "UserDataSvc",
+        "MessagingService",
+        "WalletService",
+        "PhoneSvc",
+        "SEMgrSvc",
+        "WpcMonSvc",
+        "RemoteRegistry",
+        "RemoteAccess",
+        "wisvc",
+        "diagnosticshub.standardcollector.service",
+        "TabletInputService",
+        "WinDefend",
+        "WdNisSvc",
+        "Sense",
+        "MDCoreSvc",
+        "SecurityHealthService",
     ] {
         let key = format!(r"HKLM\YUUKAA_SYS\ControlSet001\Services\{svc}");
         let _ = run_cmd("reg", &["add", &key, "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f"]);
     }
-    // Merge svchost processes & trim NTFS overhead (WinRust debloat/explorer tweaks)
+    // Merge svchost processes, disable VBS/HVCI & Hibernate, trim NTFS overhead
     let _ = run_cmd("reg", &[
         "add", r"HKLM\YUUKAA_SYS\ControlSet001\Control", "/v", "SvcHostSplitThresholdInKB", "/t", "REG_DWORD", "/d", "67108864", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKLM\YUUKAA_SYS\ControlSet001\Control\DeviceGuard", "/v", "EnableVirtualizationBasedSecurity", "/t", "REG_DWORD", "/d", "0", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKLM\YUUKAA_SYS\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "/v", "Enabled", "/t", "REG_DWORD", "/d", "0", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKLM\YUUKAA_SYS\ControlSet001\Control\Power", "/v", "HibernateEnabled", "/t", "REG_DWORD", "/d", "0", "/f",
     ]);
     let _ = run_cmd("reg", &[
         "add", r"HKLM\YUUKAA_SYS\ControlSet001\Control\FileSystem", "/v", "NtfsDisableLastAccessUpdate", "/t", "REG_DWORD", "/d", "2147483649", "/f",
@@ -657,15 +820,17 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
     sys.unload()?;
 
     // 3. Default User NTUSER.DAT (best-effort: Win11 26xxx ACL-protects some Explorer\Advanced values)
-    println!("[7/9] Applying offline Default User (NTUSER.DAT) defaults...");
+    println!("[7/10] Applying offline Default User (NTUSER.DAT) defaults...");
     let def = RegHiveGuard::load(r"HKU\YUUKAA_DEF", &mount_dir.join(r"Users\Default\NTUSER.DAT"))?;
     let def_dwords = [
         (r"HKU\YUUKAA_DEF\Software\rs-shell", "ReplaceExplorer", "1"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", "0"),
+        (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", "2"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", "0"),
+        (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", "0"),
         (r"HKU\YUUKAA_DEF\Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions", "1"),
@@ -674,12 +839,42 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "OemPreInstalledAppsEnabled", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled", "0"),
         (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "RotatingLockScreenOverlayEnabled", "0"),
+        (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\DWM", "EnableAeroPeek", "0"),
+        (r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\DWM", "AlwaysHibernateThumbnails", "0"),
     ];
     for (key, val, data) in def_dwords {
         if let Ok((false, _, err)) = run_cmd("reg", &["add", key, "/v", val, "/t", "REG_DWORD", "/d", data, "/f"]) {
             println!("[warn] Optional NTUSER.DAT tweak {key}\\{val} skipped: {}", err.trim());
         }
     }
+    for sub in [
+        "AnimateMinMax", "ComboBoxAnimation", "ControlAnimations", "CursorShadow",
+        "DragFullWindows", "DropShadow", "DWMAeroPeekEnabled", "ListBoxSmoothScrolling",
+        "MenuAnimation", "SelectionFade", "TaskbarAnimations", "TooltipAnimation",
+    ] {
+        let key = format!(r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects\{sub}");
+        let _ = run_cmd("reg", &["add", &key, "/v", "DefaultApplied", "/t", "REG_DWORD", "/d", "0", "/f"]);
+    }
+    let _ = run_cmd("reg", &[
+        "add", r"HKU\YUUKAA_DEF\Control Panel\Desktop",
+        "/v", "DragFullWindows", "/t", "REG_SZ", "/d", "0", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKU\YUUKAA_DEF\Control Panel\Desktop",
+        "/v", "MenuShowDelay", "/t", "REG_SZ", "/d", "0", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKU\YUUKAA_DEF\Control Panel\Desktop",
+        "/v", "UserPreferencesMask", "/t", "REG_BINARY", "/d", "9012038010000000", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKU\YUUKAA_DEF\Control Panel\Desktop\WindowMetrics",
+        "/v", "MinAnimate", "/t", "REG_SZ", "/d", "0", "/f",
+    ]);
+    let _ = run_cmd("reg", &[
+        "add", r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Run",
+        "/v", "YuukaaGuard", "/t", "REG_SZ", "/d", r#""C:\Program Files\YuukaaSuite\YuukaaGuard.exe" --tray --shield"#, "/f",
+    ]);
     for cls in ["Directory", "Folder", "Drive"] {
         let cmd_key = format!(r"HKU\YUUKAA_DEF\Software\Classes\{cls}\shell\open\command");
         let _ = run_cmd("reg", &[
@@ -692,6 +887,12 @@ fn apply_offline_registry(mount_dir: &Path) -> Result<(), String> {
     let _ = run_cmd("reg", &[
         "delete", r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "OneDriveSetup", "/f",
     ]);
+    for loc_key in [
+        r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+        r"HKU\YUUKAA_DEF\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+    ] {
+        let _ = run_cmd("reg", &["add", loc_key, "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"]);
+    }
     def.unload()?;
 
     Ok(())
@@ -839,7 +1040,33 @@ fn cmd_build(opts: &CliOpts) -> Result<(), String> {
         );
     }
 
-    println!("[7/9] Injecting WinRust (full layout), YuukaaSuite, YuukaaGuard DB, SetupComplete & Hosts...");
+    println!("[6/10] Stripping legacy Windows capabilities (keeping Wi-Fi, fonts, NetFx3 & WebView2)...");
+    if let Ok((_, cap_out, _)) = run_cmd(
+        "dism",
+        &[&format!("/Image:{}", work_mount.display()), "/Get-Capabilities"],
+    ) {
+        let cap_remove: Vec<String> = parse_capabilities(&cap_out)
+            .into_iter()
+            .filter(|c| should_remove_capability(c))
+            .collect();
+        println!("      Matched {} unused capability package(s)...", cap_remove.len());
+        for cap in &cap_remove {
+            println!("      - Removing capability {cap}");
+            let _ = run_cmd(
+                "dism",
+                &[
+                    &format!("/Image:{}", work_mount.display()),
+                    "/Remove-Capability",
+                    &format!("/CapabilityName:{cap}"),
+                ],
+            );
+        }
+    }
+
+    println!("[6/10] Removing offline OneDrive setup & Microsoft Edge browser (keeping EdgeWebView2)...");
+    strip_offline_edge_and_bloat(&work_mount);
+
+    println!("[7/10] Injecting WinRust (full layout + Chrome-RS + Shim), YuukaaSuite, YuukaaGuard DB, SetupComplete & Hosts...");
     let n_wr = inject_winrust_layout(&opts.root.join("payload").join("winrust"), &work_mount)?;
     let n_yk = copy_dir_all(&opts.root.join("payload").join("yuukaa"), &work_mount.join("Program Files").join("YuukaaSuite"))?;
     fs::copy(
@@ -866,9 +1093,75 @@ fn cmd_build(opts: &CliOpts) -> Result<(), String> {
 
     apply_offline_registry(&work_mount)?;
 
-    println!("[8/9] Committing and unmounting install.wim...");
+    println!("[8/10] Running WinSxS ResetBase cleanup (best-effort) & committing install.wim...");
+    if let Err(e) = run_streaming(
+        "dism",
+        &[
+            &format!("/Image:{}", work_mount.display()),
+            "/Cleanup-Image",
+            "/StartComponentCleanup",
+            "/ResetBase",
+        ],
+    ) {
+        println!("[warn] WinSxS ResetBase skipped/partial: {e}");
+    }
     wim_guard.commit()?;
+
+    let sources_dir = work_iso.join("sources");
+    clean_stale_install_images(&sources_dir);
+    if opts.use_esd {
+        println!("[9/10] Exporting recovery-compressed sources\\install.esd...");
+        let dest_esd = sources_dir.join("install.esd");
+        run_streaming(
+            "dism",
+            &[
+                "/Export-Image",
+                &format!("/SourceImageFile:{}", dest_wim.display()),
+                "/SourceIndex:1",
+                &format!("/DestinationImageFile:{}", dest_esd.display()),
+                "/Compress:recovery",
+                "/CheckIntegrity",
+            ],
+        )?;
+        if dest_esd.is_file() {
+            let _ = fs::remove_file(&dest_wim);
+        }
+    } else {
+        println!("[9/10] Splitting sources\\install.swm (<= 3,800 MB chunks for Portable FAT32 & low-RAM WinPE)...");
+        let dest_swm = sources_dir.join("install.swm");
+        run_streaming(
+            "dism",
+            &[
+                "/Split-Image",
+                &format!("/ImageFile:{}", dest_wim.display()),
+                &format!("/SWMFile:{}", dest_swm.display()),
+                "/FileSize:3800",
+            ],
+        )?;
+        if dest_swm.is_file() {
+            let _ = fs::remove_file(&dest_wim);
+        }
+    }
+
     package_work_iso(opts)
+}
+
+fn clean_stale_install_images(sources_dir: &Path) {
+    let _ = fs::remove_file(sources_dir.join("install.esd"));
+    if let Ok(entries) = fs::read_dir(sources_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("install") && name.ends_with(".swm") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn has_prepared_install_media(sources_dir: &Path) -> bool {
+    sources_dir.join("install.swm").is_file()
+        || sources_dir.join("install.esd").is_file()
+        || sources_dir.join("install.wim").is_file()
 }
 
 fn package_work_iso(opts: &CliOpts) -> Result<(), String> {
@@ -879,13 +1172,14 @@ fn package_work_iso(opts: &CliOpts) -> Result<(), String> {
     }
     let work_iso = opts.root.join("work").join("iso");
     let work_mount = opts.root.join("work").join("mount");
-    if !work_iso.join("sources").join("install.wim").is_file() {
-        return Err(format!("Missing prepared WIM at {}; run 'build' first.", work_iso.join("sources").join("install.wim").display()));
+    let sources_dir = work_iso.join("sources");
+    if !has_prepared_install_media(&sources_dir) {
+        return Err(format!("Missing prepared install.swm/install.esd/install.wim in {}; run 'build' first.", sources_dir.display()));
     }
     fs::copy(opts.root.join("config").join("autounattend.xml"), work_iso.join("autounattend.xml"))
         .map_err(|e| format!("copy autounattend.xml: {e}"))?;
 
-    println!("[9/9] Packaging bootable UEFI+BIOS ISO -> {}...", out_iso.display());
+    println!("[10/10] Packaging bootable UEFI+BIOS ISO -> {}...", out_iso.display());
     let osc_args = build_oscdimg_args(&work_iso, &out_iso);
     let osc_refs: Vec<&str> = osc_args.iter().map(String::as_str).collect();
     run_streaming(&oscdimg.to_string_lossy(), &osc_refs)?;
@@ -905,7 +1199,7 @@ fn parse_args() -> Result<CliOpts, String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "check".into());
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
-        return Err("Usage: windows-rust-iso <check|build|package> [--root DIR] [--iso PATH] [--index N] [--edition NAME] [--out PATH] [--keep-work]".into());
+        return Err("Usage: windows-rust-iso <check|build|package> [--root DIR] [--iso PATH] [--index N] [--edition NAME] [--out PATH] [--esd] [--keep-work]".into());
     }
     let mut opts = CliOpts {
         cmd,
@@ -915,6 +1209,7 @@ fn parse_args() -> Result<CliOpts, String> {
         index: None,
         edition: "Windows 11 Pro".into(),
         keep_work: false,
+        use_esd: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -927,7 +1222,8 @@ fn parse_args() -> Result<CliOpts, String> {
             }
             "--edition" => opts.edition = args.next().ok_or("--edition needs a string")?,
             "--keep-work" => opts.keep_work = true,
-            "-h" | "--help" => return Err("Usage: windows-rust-iso <check|build|package> [--root DIR] [--iso PATH] [--index N] [--edition NAME] [--out PATH] [--keep-work]".into()),
+            "--esd" => opts.use_esd = true,
+            "-h" | "--help" => return Err("Usage: windows-rust-iso <check|build|package> [--root DIR] [--iso PATH] [--index N] [--edition NAME] [--out PATH] [--esd] [--keep-work]".into()),
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -1003,6 +1299,23 @@ Name : Windows 11 Pro for Workstations";
     }
 
     #[test]
+    fn parses_and_filters_installed_capabilities_safely() {
+        let sample = "\
+Capability Identity : App.StepsRecorder~~~~0.0.1.0
+State : Installed
+
+Capability Identity : NetFx3~~~~
+State : Installed
+
+Capability Identity : Hello.Face.20134~~~~0.0.1.0
+State : Not Present";
+        let installed = parse_capabilities(sample);
+        assert_eq!(installed, vec!["App.StepsRecorder~~~~0.0.1.0", "NetFx3~~~~"]);
+        assert!(should_remove_capability(&installed[0]));
+        assert!(!should_remove_capability(&installed[1]));
+    }
+
+    #[test]
     fn builds_uefi_and_bios_oscdimg_args() {
         let args = build_oscdimg_args(
             Path::new(r"G:\windows-rust-iso\work\iso"),
@@ -1011,5 +1324,19 @@ Name : Windows 11 Pro for Workstations";
         assert_eq!(args[0], "-m");
         assert!(args.iter().any(|a| a.contains("etfsboot.com") && a.contains("efisys.bin")));
         assert_eq!(args.last().unwrap(), r"G:\windows-rust-iso\output\Win11-Yuukaa.iso");
+    }
+
+    #[test]
+    fn accepts_split_swm_as_valid_install_media() {
+        let dir = env::temp_dir().join(format!("yuukaa_swm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!has_prepared_install_media(&dir));
+        fs::write(dir.join("install.swm"), b"swm1").unwrap();
+        fs::write(dir.join("install2.swm"), b"swm2").unwrap();
+        assert!(has_prepared_install_media(&dir));
+        clean_stale_install_images(&dir);
+        assert!(!has_prepared_install_media(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
